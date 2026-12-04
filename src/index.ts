@@ -17,6 +17,7 @@ import {
   TRIGGER_TYPE,
   loadOrCreateAssignmentFile,
   readAssignment,
+  cronScheduledTime,
 } from 'spinal-model-analysis';
 import type {
   IResolvedTrigger,
@@ -307,9 +308,26 @@ class SpinalOrganAnalysis {
     }
     console.log(`[Organ]   → Cron trigger: "${expression}"${trigger.id ? ` (${trigger.id})` : ''}`);
 
+    let warnedAboutTime = false;
     const cronJob = new CronJob(expression, () => {
+      // The run stands for the time it was scheduled for, not the moment the timer fired (a few
+      // ms later, more when the organ is busy): its points land exactly on 10:00, "the last hour"
+      // is 09:00 → 10:00, and a replay of the same slot overwrites the same point.
+      const firedAt = Date.now();
+      let referenceTime = firedAt;
+      try {
+        referenceTime = cronScheduledTime(expression, firedAt);
+      } catch (error: any) {
+        if (!warnedAboutTime) {
+          warnedAboutTime = true;
+          console.warn(
+            `[Organ] Cannot tell the scheduled time of "${expression}" for ${analysisNode.getName().get()} ` +
+            `(${error?.message ?? error}); its runs are stamped with the time they start.`
+          );
+        }
+      }
       this.executeAnalysis(analysisNode, {
-        referenceTime: Date.now(),
+        referenceTime,
         trigger: {
           id: trigger.id,
           type: TRIGGER_TYPE.CRON,
