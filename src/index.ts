@@ -81,6 +81,8 @@ class SpinalOrganAnalysis {
 
   /** This organ's name = key of its assignment file in the hub (/etc/Organs/Analysis/<name>). */
   private readonly organName: string = process.env.ORGAN_NAME ?? 'spinal-organ-analysis';
+  /** Who the execution reports say ran the analysis: this organ. */
+  private readonly reportSource = { kind: 'organ' as const, name: this.organName };
   /**
    * Live assignment record for this organ, or null if it couldn't be loaded (in which case
    * the organ falls back to running everything). When the record's `enabled` is false, the
@@ -498,8 +500,9 @@ class SpinalOrganAnalysis {
     const startTime = performance.now();
 
     try {
+      // The run's report is kept with the analysis (its last runs, its last failed ones).
       const result: AnalysisExecutionResult =
-        await spinalAnalysisExecutionService.executeAnalysis(analysisNode, metadata);
+        await spinalAnalysisExecutionService.executeAnalysis(analysisNode, { ...metadata, report: this.reportSource });
 
       const elapsed = (performance.now() - startTime).toFixed(2);
       const succeeded = result.results.filter((r) => r.success).length;
@@ -537,7 +540,7 @@ class SpinalOrganAnalysis {
         await spinalAnalysisExecutionService.executeAnalysisForWorkNode(
           analysisNode,
           workNode,
-          metadata
+          { ...metadata, report: this.reportSource }
         );
 
       const elapsed = (performance.now() - startTime).toFixed(2);
