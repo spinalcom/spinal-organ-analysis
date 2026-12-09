@@ -16,21 +16,17 @@
   "keywords": [],
   "author": "",
   "license": "ISC",
+  "engines": {
+    "node": ">=24"
+  },
   "dependencies": {
-    "chart.js": "^4.4.1",
-    "cron": "^3.1.6",
-    "cron-parser": "^4.9.0",
-    "dotenv": "^15.0.0",
-    "ejs": "^3.1.9",
-    "googleapis": "^118.0.0",
-    "lodash": "^4.17.21",
-    "moment": "^2.29.4",
-    "path": "^0.12.7"
+    "cron": "^4.4.2",
+    "dotenv": "^18.0.10",
+    "moment": "^2.31.0"
   },
   "devDependencies": {
-    "@types/ejs": "^3.1.2",
-    "@types/node": "^18.11.18",
-    "typescript": "^4.9.5"
+    "@types/node": "^24.19.4",
+    "typescript": "^6.0.3"
   },
   "spinalDependencies": {
     "spinal-core-connectorjs": "spinal-core-connectorjs",

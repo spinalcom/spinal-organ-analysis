@@ -52,7 +52,7 @@ import { performance } from 'perf_hooks';
 import moment from 'moment';
 import { setInterval } from 'timers';
 
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
 
 type ModelBinding = {
   entity: SpinalNodeRef;
