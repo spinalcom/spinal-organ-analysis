@@ -31,7 +31,7 @@ import { CronJob } from 'cron';
 import { performance } from 'perf_hooks';
 import { covBindingKey, modelSnapshot, planCOVRefresh } from './covBindings';
 
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
 
 // ─────────────────────────────────────────────────────────
 //  TYPES
