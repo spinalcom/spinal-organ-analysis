@@ -29,6 +29,7 @@ DIGITALTWIN_PATH=             # The path of the digital twin in the spinalhub
 UPDATE_ANALYTIC_QUEUE_TIMER=  # Time (in ms) between each update of the analytic queue
 ORGAN_NAME=                   # The name of the organ
 REPORT_TIMER=                 # Time (in ms) between each report
+HEARTBEAT_TIMER=              # Time (in ms) between two signs of life (optional, 30000 by default)
 
 TWILIO_SID=                   # The SID of the Twilio account (optional)
 TWILIO_TOKEN=                 # The token of the Twilio account (optional)
@@ -66,6 +67,39 @@ Or using [pm2](https://pm2.keymetrics.io/docs/usage/quick-start/)
 pm2 start node dist/index.js
 ```
 
+To run the tests of the bookkeeping that needs no hub (`src/runGuard.ts`):
 
+```bash
+npm test
+```
 
+## Triggers that fire during a run
 
+A trigger does not wait for the run it started before: an interval shorter than the run, a CRON time
+while the night's run goes on, a value that changes while its room is being computed. The analysis
+module does not start a run that would overlap one in progress — a run on all the work nodes overlaps
+any run of the same analysis; a COV run on one work node overlaps a run on all of them, or one on the
+same work node. It keeps a `skipped` report and throws `AnalysisRunSkippedError`.
+
+The organ does not take that for a failure:
+
+- **A time trigger (interval, CRON)** fires again by itself. The skip is counted. The log says it at
+  the first skip of a streak, then in one line when the run ends:
+  `Analysis "X": 4 trigger(s) skipped while it ran (2 min 05 s) — its runs outlast its triggers.`
+  With spinal-model-analysis 3.12.0 the skips in a row are one report (`skippedCount`), and the run
+  health tells the analysis as `overlapping`.
+- **A COV trigger** does not fire again: the value changed, and will not change again to say so. The
+  run is held — one per work node and trigger, the last change wins — and starts when the run in
+  progress is over. Held runs go one after the other. They are dropped with the binds when the
+  analysis is removed, deactivated or changed. With spinal-model-analysis 3.12.0 the organ asks the
+  module first (`wouldRunOverlap`), so no `skipped` report is kept for a run that only waited; with
+  an older module the run is held after the module skipped it.
+
+## Sign of life
+
+Every `HEARTBEAT_TIMER` ms the organ writes a heartbeat in its assignment record
+(`/etc/Organs/Analysis/<ORGAN_NAME>`): the time, its interval, when the process started, the module
+version, how many analyses it runs. The run health (spinal-model-analysis 3.12.0,
+`GET /api/v1/analysis/health`) reads it: an Active analysis whose organs stopped is told `organ-down`
+instead of only `late`. The heartbeat has its own timer, so a long sync is not a stopped organ. With
+an older module the organ writes none, and nothing is claimed about it.
