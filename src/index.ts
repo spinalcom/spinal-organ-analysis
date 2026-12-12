@@ -27,11 +27,29 @@ import type {
   ExecutionMetadata,
   AnalysisAssignmentModel,
 } from 'spinal-model-analysis';
+import * as analysisModule from 'spinal-model-analysis';
 import { CronJob } from 'cron';
 import { performance } from 'perf_hooks';
 import { covBindingKey, modelSnapshot, planCOVRefresh } from './covBindings';
+import { HeldRuns, SkipCounter, formatDuration, isRunSkipped } from './runGuard';
 
 require('dotenv').config();
+
+/**
+ * What spinal-model-analysis gives since 3.12.0. Read at run time, so this organ also builds and
+ * runs with an older module: without them it holds no COV run before the module skips it (it
+ * holds it after), and writes no heartbeat.
+ */
+const optionalModule = analysisModule as unknown as {
+  /** Whether a run of the analysis (on this work node, or on all) would be skipped as overlapping. */
+  wouldRunOverlap?: (analysisId: string, workNodeId?: string) => boolean;
+  /** Writes this organ's sign of life in its assignment record, for the run health. */
+  touchOrganHeartbeat?: (
+    model: AnalysisAssignmentModel,
+    heartbeat: { everyMs: number; startedAt?: number; moduleVersion?: string; handling?: number }
+  ) => void;
+  VERSION?: string;
+};
 
 // ─────────────────────────────────────────────────────────
 //  TYPES
@@ -48,6 +66,8 @@ interface COVBinding {
 }
 
 interface AnalyticHandle {
+  /** The analysis node's id: the key of the module's run lock, and of the runs held here. */
+  nodeId: string;
   intervals: NodeJS.Timeout[];
   cronJobs: CronJob[];
   bindings: COVBinding[];
@@ -60,6 +80,15 @@ interface AnalyticHandle {
 }
 
 type HandledAnalytics = Map<string, AnalyticHandle>;
+
+/** A COV run held while a run of its analysis is in progress (see runGuard). */
+interface HeldCovRun {
+  analysisNode: SpinalNode<any>;
+  workNode: SpinalNode<any>;
+  metadata: ExecutionMetadata;
+  /** The setup the bind belongs to: a run held for a setup that was cleared since is dropped. */
+  handle: AnalyticHandle;
+}
 
 // ─────────────────────────────────────────────────────────
 //  CONNECTION ERROR HANDLER
@@ -89,6 +118,14 @@ class SpinalOrganAnalysis {
    * organ also runs everything — assignment is fully opt-in.
    */
   private assignment: AnalysisAssignmentModel | null = null;
+
+  /** When this process started: part of its heartbeat. */
+  private readonly startedAt = Date.now();
+  /** Triggers skipped per analysis since its last run ended (a run was still in progress). */
+  private readonly skips = new SkipCounter();
+  /** COV runs held until the run in progress of their analysis is over. */
+  private readonly heldCov = new HeldRuns<HeldCovRun>();
+  private warnedHeartbeat = false;
 
   // ─── INITIALIZATION ──────────────────────────────────
 
@@ -227,6 +264,7 @@ class SpinalOrganAnalysis {
     console.log(`[Organ] Setting up analysis: ${name} (${id})`);
 
     const handle: AnalyticHandle = {
+      nodeId: analysisNode.getId().get(),
       intervals: [],
       cronJobs: [],
       bindings: [],
@@ -349,11 +387,12 @@ class SpinalOrganAnalysis {
   ): void {
     const registerName = trigger.inputRegister;
     if (!registerName) {
-      console.warn(`[Organ] COV trigger missing inputRegister for ${analysisNode.getName().get()}`);
+      console.warn(`[Organ] COV trigger without a block to watch for ${analysisNode.getName().get()}`);
       return;
     }
+    // Since module 3.11.0 a COV trigger watches a block (blockRef); before, a register.
     console.log(
-      `[Organ]   → COV trigger on register "${registerName}"` +
+      `[Organ]   → COV trigger on ${trigger.blockRef ? 'block' : 'register'} "${trigger.blockRef ?? registerName}"` +
       (trigger.threshold !== undefined ? ` (threshold: ${trigger.threshold})` : '') +
       (trigger.id ? ` (${trigger.id})` : '')
     );
@@ -435,7 +474,7 @@ class SpinalOrganAnalysis {
       this.warnOnce(
         handle,
         `${binding.workNode.getId().get()}|${trigger.id ?? ''}|${registerName}|not bindable`,
-        `[Organ] COV model for register "${registerName}" on "${binding.workNode.getName().get()}" is not bindable. Skipping.`
+        `[Organ] COV model of "${registerName}" on "${binding.workNode.getName().get()}" is not bindable. Skipping.`
       );
       return false;
     }
@@ -469,7 +508,7 @@ class SpinalOrganAnalysis {
           inputRegister: registerName,
           threshold: trigger.threshold,
         },
-      });
+      }, handle);
     }, false);
 
     handle.bindings.push({
@@ -492,12 +531,18 @@ class SpinalOrganAnalysis {
 
   // ─── EXECUTION ────────────────────────────────────────
 
+  /**
+   * Runs the analysis on all its work nodes (a time trigger). A trigger that fires while a run of
+   * the analysis is still in progress is skipped by the module — not a failure: it is counted,
+   * and told once (see noteSkippedTrigger).
+   */
   private async executeAnalysis(
     analysisNode: SpinalNode<any>,
     metadata: ExecutionMetadata
   ): Promise<void> {
     const name = analysisNode.getName().get();
     const startTime = performance.now();
+    let ran = true;
 
     try {
       // The run's report is kept with the analysis (its last runs, its last failed ones).
@@ -506,8 +551,12 @@ class SpinalOrganAnalysis {
 
       const elapsed = (performance.now() - startTime).toFixed(2);
       const succeeded = result.results.filter((r) => r.success).length;
+      // Under the 'continue' policy a work node "succeeds" with blocks in error: say so, or a
+      // partial run reads as a clean one.
+      const blockErrors = countBlockErrors(result);
       console.log(
-        `[Organ] Analysis "${name}" complete: ${succeeded}/${result.totalWorkNodes} succeeded (${elapsed}ms)`
+        `[Organ] Analysis "${name}" complete: ${succeeded}/${result.totalWorkNodes} succeeded` +
+        `${blockErrors > 0 ? `, ${blockErrors} block error(s) — see its report` : ''} (${elapsed}ms)`
       );
 
       // Log failures
@@ -517,24 +566,42 @@ class SpinalOrganAnalysis {
         }
       }
     } catch (e: any) {
+      if (isRunSkipped(e)) {
+        ran = false;
+        this.noteSkippedTrigger(analysisNode, metadata);
+        return;
+      }
       const elapsed = (performance.now() - startTime).toFixed(2);
       console.error(`[Organ] Analysis "${name}" failed after ${elapsed}ms: ${e.message}`);
+    } finally {
+      if (ran) await this.afterRun(analysisNode, performance.now() - startTime);
     }
   }
 
   /**
    * Runs the analysis pipeline for a single work node (used by COV triggers,
    * which fire per bound model rather than for the whole analysis).
+   *
+   * A change that arrives while a run would overlap — a run on all the work nodes, or one on this
+   * work node — is held and runs when that run is over: unlike a time trigger, the change does
+   * not come again, and skipping it would leave the analysis on the old value.
    */
   private async executeAnalysisForWorkNode(
     analysisNode: SpinalNode<any>,
     workNode: SpinalNode<any>,
-    metadata: ExecutionMetadata
+    metadata: ExecutionMetadata,
+    handle: AnalyticHandle
   ): Promise<void> {
     const name = analysisNode.getName().get();
     const workNodeName = workNode.getName().get();
-    const startTime = performance.now();
 
+    if (optionalModule.wouldRunOverlap?.(analysisNode.getId().get(), workNode.getId().get())) {
+      this.holdCovRun({ analysisNode, workNode, metadata, handle });
+      return;
+    }
+
+    const startTime = performance.now();
+    let ran = true;
     try {
       const result: AnalysisExecutionResult =
         await spinalAnalysisExecutionService.executeAnalysisForWorkNode(
@@ -546,8 +613,10 @@ class SpinalOrganAnalysis {
       const elapsed = (performance.now() - startTime).toFixed(2);
       const r = result.results[0];
       if (r?.success) {
+        const blockErrors = countBlockErrors(result);
         console.log(
-          `[Organ] Analysis "${name}" on "${workNodeName}" complete (${elapsed}ms)`
+          `[Organ] Analysis "${name}" on "${workNodeName}" complete` +
+          `${blockErrors > 0 ? `, ${blockErrors} block error(s) — see its report` : ''} (${elapsed}ms)`
         );
       } else {
         console.error(
@@ -555,10 +624,97 @@ class SpinalOrganAnalysis {
         );
       }
     } catch (e: any) {
+      if (isRunSkipped(e)) {
+        // A module without wouldRunOverlap, or a run that started in between: held all the same.
+        ran = false;
+        this.holdCovRun({ analysisNode, workNode, metadata, handle });
+        return;
+      }
       const elapsed = (performance.now() - startTime).toFixed(2);
       console.error(
         `[Organ] Analysis "${name}" on "${workNodeName}" failed after ${elapsed}ms: ${e.message}`
       );
+    } finally {
+      if (ran) await this.afterRun(analysisNode, performance.now() - startTime);
+    }
+  }
+
+  // ─── OVERLAPPING TRIGGERS ─────────────────────────────
+
+  /**
+   * A time trigger fired while a run of the analysis was still in progress: the module skipped it
+   * and kept a `skipped` report. Said once per streak — an interval shorter than its run would
+   * otherwise write this line at every tick; the count comes when the run ends (afterRun).
+   */
+  private noteSkippedTrigger(analysisNode: SpinalNode<any>, metadata: ExecutionMetadata): void {
+    if (!this.skips.note(analysisNode.getId().get())) return;
+    const trigger = metadata.trigger;
+    console.warn(
+      `[Organ] Analysis "${analysisNode.getName().get()}": trigger ` +
+      `${trigger?.type ?? ''}${trigger?.id ? ` "${trigger.id}"` : ''} skipped — its previous run is still in progress. ` +
+      'Not a failure; further skips are counted until that run ends.'
+    );
+  }
+
+  /** Holds a COV run until the run in progress of its analysis is over (one per work node and trigger). */
+  private holdCovRun(run: HeldCovRun): void {
+    const trigger = run.metadata.trigger;
+    const key = covBindingKey(run.workNode, { id: trigger?.id, inputRegister: trigger?.inputRegister });
+    if (this.heldCov.hold(run.handle.nodeId, key, run)) {
+      console.log(
+        `[Organ] Analysis "${run.analysisNode.getName().get()}" on "${run.workNode.getName().get()}": ` +
+        'value changed during a run — held, it runs when that run is over.'
+      );
+    }
+  }
+
+  /**
+   * After a run of an analysis ended (whatever its outcome): tells how many time triggers it
+   * outlasted, then runs the COV changes held meanwhile, one after the other.
+   */
+  private async afterRun(analysisNode: SpinalNode<any>, elapsedMs: number): Promise<void> {
+    // Called from a finally, at the end of a run nobody awaits (a timer, a bind): nothing may
+    // escape from here, or it would be an unhandled rejection of the whole organ.
+    try {
+      const nodeId = analysisNode.getId().get();
+      const skipped = this.skips.take(nodeId);
+      if (skipped > 0) {
+        console.warn(
+          `[Organ] Analysis "${analysisNode.getName().get()}": ${skipped} trigger(s) skipped while it ran ` +
+          `(${formatDuration(elapsedMs)}) — its runs outlast its triggers.`
+        );
+      }
+      for (const held of this.heldCov.take(nodeId)) {
+        // The analysis was removed, deactivated or changed since: its binds are gone, so is this run.
+        if (this.handledAnalytics.get(String(held.analysisNode._server_id)) !== held.handle) continue;
+        await this.executeAnalysisForWorkNode(held.analysisNode, held.workNode, held.metadata, held.handle);
+      }
+    } catch (e: any) {
+      console.error(`[Organ] After a run of an analysis, the held COV runs could not all be started: ${e?.message ?? e}`);
+    }
+  }
+
+  // ─── HEARTBEAT ────────────────────────────────────────
+
+  /**
+   * Writes this organ's sign of life in its assignment record (module 3.12.0): the run health
+   * reads it to tell an analysis that does not run because its organ stopped.
+   */
+  public heartbeat(everyMs: number): void {
+    const touch = optionalModule.touchOrganHeartbeat;
+    if (!this.assignment || typeof touch !== 'function') return;
+    try {
+      touch(this.assignment, {
+        everyMs,
+        startedAt: this.startedAt,
+        moduleVersion: optionalModule.VERSION,
+        handling: this.handledAnalytics.size,
+      });
+    } catch (e: any) {
+      if (!this.warnedHeartbeat) {
+        this.warnedHeartbeat = true;
+        console.warn(`[Organ] Heartbeat not written: ${e?.message ?? e}`);
+      }
     }
   }
 
@@ -573,9 +729,20 @@ class SpinalOrganAnalysis {
     for (const binding of handle.bindings) {
       binding.model.unbind(binding.bindProcess);
     }
+    const dropped = this.heldCov.clear(handle.nodeId);
+    if (dropped > 0) console.log(`[Organ] Analysis ${id}: ${dropped} held COV run(s) dropped with its binds.`);
+    this.skips.clear(handle.nodeId);
 
     this.handledAnalytics.delete(id);
   }
+}
+
+/** The blocks in error of a run whose work nodes went on (errorPolicy 'continue'). */
+function countBlockErrors(result: AnalysisExecutionResult): number {
+  return result.results.reduce(
+    (sum, r) => sum + (r.blockFailures ?? []).filter((failure) => failure.reason === 'error').length,
+    0
+  );
 }
 
 // ─────────────────────────────────────────────────────────
@@ -586,6 +753,12 @@ async function main() {
   const organ = new SpinalOrganAnalysis();
   await organ.init();
   await organ.syncAnalytics();
+
+  // A sign of life on its own timer: a long sync (a large graph, a hub that answers late) is not
+  // a stopped organ.
+  const heartbeatInterval = Math.max(5000, parseInt(process.env.HEARTBEAT_TIMER ?? '30000'));
+  organ.heartbeat(heartbeatInterval);
+  setInterval(() => organ.heartbeat(heartbeatInterval), heartbeatInterval);
 
   // Periodically re-sync to pick up new/removed analyses
   const pollInterval = parseInt(process.env.UPDATE_ANALYTIC_QUEUE_TIMER ?? '30000');
