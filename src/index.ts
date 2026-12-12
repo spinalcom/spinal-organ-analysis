@@ -673,18 +673,24 @@ class SpinalOrganAnalysis {
    * outlasted, then runs the COV changes held meanwhile, one after the other.
    */
   private async afterRun(analysisNode: SpinalNode<any>, elapsedMs: number): Promise<void> {
-    const nodeId = analysisNode.getId().get();
-    const skipped = this.skips.take(nodeId);
-    if (skipped > 0) {
-      console.warn(
-        `[Organ] Analysis "${analysisNode.getName().get()}": ${skipped} trigger(s) skipped while it ran ` +
-        `(${formatDuration(elapsedMs)}) — its runs outlast its triggers.`
-      );
-    }
-    for (const held of this.heldCov.take(nodeId)) {
-      // The analysis was removed, deactivated or changed since: its binds are gone, so is this run.
-      if (this.handledAnalytics.get(String(held.analysisNode._server_id)) !== held.handle) continue;
-      await this.executeAnalysisForWorkNode(held.analysisNode, held.workNode, held.metadata, held.handle);
+    // Called from a finally, at the end of a run nobody awaits (a timer, a bind): nothing may
+    // escape from here, or it would be an unhandled rejection of the whole organ.
+    try {
+      const nodeId = analysisNode.getId().get();
+      const skipped = this.skips.take(nodeId);
+      if (skipped > 0) {
+        console.warn(
+          `[Organ] Analysis "${analysisNode.getName().get()}": ${skipped} trigger(s) skipped while it ran ` +
+          `(${formatDuration(elapsedMs)}) — its runs outlast its triggers.`
+        );
+      }
+      for (const held of this.heldCov.take(nodeId)) {
+        // The analysis was removed, deactivated or changed since: its binds are gone, so is this run.
+        if (this.handledAnalytics.get(String(held.analysisNode._server_id)) !== held.handle) continue;
+        await this.executeAnalysisForWorkNode(held.analysisNode, held.workNode, held.metadata, held.handle);
+      }
+    } catch (e: any) {
+      console.error(`[Organ] After a run of an analysis, the held COV runs could not all be started: ${e?.message ?? e}`);
     }
   }
 
