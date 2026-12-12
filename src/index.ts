@@ -551,8 +551,12 @@ class SpinalOrganAnalysis {
 
       const elapsed = (performance.now() - startTime).toFixed(2);
       const succeeded = result.results.filter((r) => r.success).length;
+      // Under the 'continue' policy a work node "succeeds" with blocks in error: say so, or a
+      // partial run reads as a clean one.
+      const blockErrors = countBlockErrors(result);
       console.log(
-        `[Organ] Analysis "${name}" complete: ${succeeded}/${result.totalWorkNodes} succeeded (${elapsed}ms)`
+        `[Organ] Analysis "${name}" complete: ${succeeded}/${result.totalWorkNodes} succeeded` +
+        `${blockErrors > 0 ? `, ${blockErrors} block error(s) — see its report` : ''} (${elapsed}ms)`
       );
 
       // Log failures
@@ -609,8 +613,10 @@ class SpinalOrganAnalysis {
       const elapsed = (performance.now() - startTime).toFixed(2);
       const r = result.results[0];
       if (r?.success) {
+        const blockErrors = countBlockErrors(result);
         console.log(
-          `[Organ] Analysis "${name}" on "${workNodeName}" complete (${elapsed}ms)`
+          `[Organ] Analysis "${name}" on "${workNodeName}" complete` +
+          `${blockErrors > 0 ? `, ${blockErrors} block error(s) — see its report` : ''} (${elapsed}ms)`
         );
       } else {
         console.error(
@@ -723,6 +729,14 @@ class SpinalOrganAnalysis {
 
     this.handledAnalytics.delete(id);
   }
+}
+
+/** The blocks in error of a run whose work nodes went on (errorPolicy 'continue'). */
+function countBlockErrors(result: AnalysisExecutionResult): number {
+  return result.results.reduce(
+    (sum, r) => sum + (r.blockFailures ?? []).filter((failure) => failure.reason === 'error').length,
+    0
+  );
 }
 
 // ─────────────────────────────────────────────────────────
